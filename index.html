@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Hand-Tracking Basketball — Prototype</title>
+  <style>
+    /* Minimal playful sporty theme with responsive layout */
+    :root{--ui-bg: rgba(255,255,255,0.85); --accent:#ff6b35; --muted:#222}
+    html,body{height:100%;margin:0;font-family:Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial}
+    #app{position:relative;width:100%;height:100vh;overflow:hidden;background:linear-gradient(180deg,#e8f7ff, #f7fbff)}
+
+    /* Camera video (hidden but available to MediaPipe) and overlay canvas */
+    video#videoEl{display:none;}
+    canvas#gameCanvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+
+    /* UI floating elements */
+    .ui{position:absolute;z-index:30;padding:10px;border-radius:12px;backdrop-filter: blur(6px);background:var(--ui-bg);box-shadow:0 6px 20px rgba(0,0,0,0.08)}
+    #scoreboard{top:12px;left:12px}
+    #controls{top:12px;right:12px;text-align:right}
+    #cameraPreview{bottom:12px;left:12px;width:140px;height:100px;overflow:hidden;opacity:0.9}
+    #cameraPreview video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+
+    /* Buttons */
+    button{border:0;padding:8px 10px;border-radius:10px;font-weight:600;background:var(--accent);color:white}
+    .secondary{background:transparent;color:var(--muted);border:1px solid rgba(0,0,0,0.06)}
+
+    /* Mobile fallback controls */
+    #fallback{position:absolute;bottom:16px;right:16px;display:flex;gap:8px}
+    #fallback button{min-width:48px}
+
+    /* Small touches for responsive */
+    @media (max-width:600px){#cameraPreview{width:110px;height:80px}}
+  </style>
+</head>
+<body>
+  <div id="app">
+    <!-- Hidden video used for camera source -->
+    <video id="videoEl" autoplay playsinline></video>
+    <!-- Simple camera preview overlay for player feedback -->
+    <div id="cameraPreview" class="ui">
+      <video id="previewVideo" autoplay playsinline muted></video>
+    </div>
+
+    <!-- Game canvas where Matter.js draws ball and hoop (we draw custom visuals for crispness) -->
+    <canvas id="gameCanvas"></canvas>
+
+    <!-- Scoreboard and controls -->
+    <div id="scoreboard" class="ui">
+      <div style="font-size:18px;font-weight:700;color:var(--muted)">Basketball</div>
+      <div id="score" style="font-size:28px;color:var(--accent);">0</div>
+    </div>
+
+    <div id="controls" class="ui">
+      <div style="margin-bottom:8px">Time: <span id="timer">--</span></div>
+      <div style="display:flex;gap:6px;justify-content:flex-end">
+        <button id="pauseBtn" class="secondary">Pause</button>
+        <button id="restartBtn">Restart</button>
+      </div>
+    </div>
+
+    <!-- Mobile fallback buttons (tapping will emulate gestures) -->
+    <div id="fallback">
+      <button id="btnMove" class="secondary">Move</button>
+      <button id="btnDribble">Dribble</button>
+      <button id="btnShoot">Shoot</button>
+    </div>
+  </div>
+
+  <!-- Libraries loaded from CDN (ok for prototype). For production, pin versions and host locally or bundle.
+       MediaPipe Hands: https://cdn.jsdelivr.net/npm/@mediapipe/hands
+       Matter.js: https://cdn.jsdelivr.net/npm/matter-js
+  -->
+  <script src="https://cdn.jsdelivr.net/npm/matter-js@0.19.0/build/matter.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+
+  <script>
+  /**
+   * Hand-tracking Basketball Game — Single-file prototype
+   * - Uses MediaPipe Hands for fingertip/palm detection
+   * - Uses Matter.js for lightweight 2D physics
+   * - Maps index fingertip to ball control, recognizes flick gestures
+   * - Optimized for mobile: low model complexity, requestAnimationFrame driven
+   *
+   * Important notes for running locally:
+   * - Camera requires https or localhost. Serve with a simple static server (e.g., `npx http-server`)
+   * - Production: pin CDN versions and bundle assets.
+   */
+
+  // -----------------------------
+  // DOM + canvas setup
+  // -----------------------------
+  const videoEl = document.getElementById('videoEl');
+  const previewVideo = document.getElementById('previewVideo');
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // UI
+  const scoreEl = document.getElementById('score');
+  const timerEl = document.getElementById('timer');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const restartBtn = document.getElementById('restartBtn');
+  const btnMove = document.getElementById('btnMove');
+  const btnDribble = document.getElementById('btnDribble');
+  const btnShoot = document.getElementById('btnShoot');
+
+  // Responsive canvas sizing
+  function resizeCanvas(){
+    canvas.width = innerWidth * devicePixelRatio;
+    canvas.height = innerHeight * devicePixelRatio;
+    canvas.style.width = innerWidth + 'px';
+    canvas.style.height = innerHeight + 'px';
+    ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+  }
+  addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  // -----------------------------
+  // Matter.js physics world
+  // -----------------------------
+  const {Engine, Render, World, Bodies, Body, Events, Runner, Composite, Vector} = Matter;
+  const engine = Engine.create();
+  engine.gravity.y = 1; // gravity scale — tweak for feel
+  const runner = Runner.create();
+  Runner.run(runner, engine);
+
+  // We'll draw physics ourselves to avoid heavy Matter.Render usage
+  const world = engine.world;
+
+  // Ball entity (a Matter body) — controlled by index fingertip
+  const BALL_RADIUS = 28;
+  const ball = Bodies.circle(200, 200, BALL_RADIUS, {restitution:0.6, friction:0.01, density:0.002});
+  World.add(world, ball);
+
+  // Hoop (simple sensor rectangle at top-right)
+  const hoopBackboard = Bodies.rectangle(innerWidth - 110, 120, 8, 120, {isStatic:true, isSensor:true});
+  const hoopRimLeft = Bodies.rectangle(innerWidth - 60, 160, 100, 8, {isStatic:true, isSensor:true, angle:0});
+  // Add a hidden scoring sensor under rim -- simplified
+  const hoopSensor = Bodies.rectangle(innerWidth - 60, 170, 60, 8, {isStatic:true, isSensor:true, label:'hoopSensor'});
+  World.add(world, [hoopBackboard, hoopRimLeft, hoopSensor]);
+
+  // Floor and walls
+  const floor = Bodies.rectangle(innerWidth/2, innerHeight+50, innerWidth*2, 100, {isStatic:true});
+  const leftWall = Bodies.rectangle(-50, innerHeight/2, 100, innerHeight*2, {isStatic:true});
+  const rightWall = Bodies.rectangle(innerWidth+50, innerHeight/2, 100, innerHeight*2, {isStatic:true});
+  World.add(world, [floor, leftWall, rightWall]);
+
+  // Resize sensor positions on window resize — simple approach: rebuild static bodies
+  function rebuildHoop(){
+    Composite.remove(world, [hoopBackboard, hoopRimLeft, hoopSensor], true);
+    const hb = Bodies.rectangle(innerWidth - 110, 120, 8, 120, {isStatic:true, isSensor:true});
+    const hr = Bodies.rectangle(innerWidth - 60, 160, 100, 8, {isStatic:true, isSensor:true, angle:0});
+    const hs = Bodies.rectangle(innerWidth - 60, 170, 60, 8, {isStatic:true, isSensor:true, label:'hoopSensor'});
+    World.add(world, [hb, hr, hs]);
+  }
+  addEventListener('resize', rebuildHoop);
+
+  // Score and game state
+  let score = 0;
+  let running = true;
+  let countdown = 60; // optional timer
+  scoreEl.textContent = score;
+  timerEl.textContent = countdown + 's';
+
+  // Hoop scoring detection — when ball collides with hoopSensor, increment score
+  Events.on(engine, 'collisionStart', function(event){
+    for(const pair of event.pairs){
+      const a = pair.bodyA, b = pair.bodyB;
+      if((a === ball && b.label === 'hoopSensor') || (b === ball && a.label === 'hoopSensor')){
+        score += 2; // simple scoring
+        scoreEl.textContent = score;
+        // small upward impulse to simulate ball passing through
+        Body.applyForce(ball, ball.position, {x:0, y:-0.02});
+      }
+    }
+  });
+
+  // -----------------------------
+  // Hand tracking setup (MediaPipe Hands)
+  // -----------------------------
+  let lastFinger = null; // last fingertip position
+  let fingerVel = {x:0,y:0};
+  let lastTime = performance.now();
+
+  // Gesture detection state
+  let verticalHistory = []; // for dribble detection
+  const DRIBBLE_WINDOW = 20; // number of samples to look back
+  const DRIBBLE_THRESHOLD = 8; // pixels of vertical oscillation to count as dribble
+  const FLICK_VY_THRESHOLD = -1.2; // upward flick threshold for shooting (negative y)
+
+  // MediaPipe Hands instance
+  const hands = new Hands({locateFile: (file) => {
+    // load from CDN - for production bundle locally
+    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+  }});
+  hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 0, // 0 for mobile / lower-latency, 1 for accuracy
+    minDetectionConfidence: 0.6,
+    minTrackingConfidence: 0.5
+  });
+
+  hands.onResults(onHandsResults);
+
+  // Camera helper provided by MediaPipe (wraps getUserMedia + frame feed)
+  let camera = null;
+
+  async function startCamera(){
+    try{
+      const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user', width:{ideal:1280}, height:{ideal:720}}, audio:false});
+      videoEl.srcObject = stream;
+      previewVideo.srcObject = stream;
+      await videoEl.play();
+
+      // MediaPipe camera helper will call hands.send for each frame
+      camera = new Camera(videoEl, {
+        onFrame: async () => {
+          await hands.send({image: videoEl});
+        },
+        width: 1280,
+        height: 720
+      });
+      camera.start();
+    }catch(err){
+      alert('Camera permission required to play. Please allow camera access and reload.');
+      console.error(err);
+    }
+  }
+  startCamera();
+
+  // Map normalized MediaPipe coordinates to screen coordinates
+  function mpToScreen(xNorm,yNorm){
+    // MediaPipe uses (0,0) top-left with x normalized horizontally left->right and y top->bottom
+    // We mirror horizontally because front camera is mirrored for user feedback
+    const w = innerWidth, h = innerHeight;
+    return {x: w - (xNorm * w), y: yNorm * h};
+  }
+
+  // -----------------------------
+  // Gesture / tracking processing
+  // -----------------------------
+  function onHandsResults(results){
+    const now = performance.now();
+    const dt = (now - lastTime) / 1000; lastTime = now;
+    if(!results.multiHandLandmarks || results.multiHandLandmarks.length === 0){
+      lastFinger = null;
+      return;
+    }
+    const landmarks = results.multiHandLandmarks[0];
+    // Index fingertip is landmark 8. Palm centre approximated by average of landmarks 0 and 9
+    const tip = landmarks[8];
+    const palm = landmarks[0];
+    const tipScreen = mpToScreen(tip.x, tip.y);
+    const palmScreen = mpToScreen(palm.x, palm.y);
+
+    // Compute velocity (simple finite diff)
+    if(lastFinger){
+      fingerVel.x = (tipScreen.x - lastFinger.x) / dt;
+      fingerVel.y = (tipScreen.y - lastFinger.y) / dt;
+    }
+    lastFinger = tipScreen;
+
+    // Maintain vertical history for detecting dribble (oscillation)
+    verticalHistory.push(tipScreen.y);
+    if(verticalHistory.length > DRIBBLE_WINDOW) verticalHistory.shift();
+
+    detectDribbleAndFlick(fingerVel, verticalHistory, dt);
+
+    // Map fingertip to ball by setting ball position gently toward finger
+    if(running){
+      // Only override position when finger is near screen and not out-of-bounds
+      const target = {x: tipScreen.x, y: tipScreen.y};
+      // Mix current physics position with target for naturalness
+      const mix = 0.25; // lower -> more physics driven, higher -> tighter follow
+      const newPos = {
+        x: ball.position.x + (target.x - ball.position.x) * mix,
+        y: ball.position.y + (target.y - ball.position.y) * mix
+      };
+      // Move ball body using a gentle velocity change instead of teleport to keep physics stable
+      const desiredVel = Vector.sub(newPos, ball.position);
+      Body.setVelocity(ball, Vector.mult(desiredVel, 0.6));
+      // Also nudge position slightly to avoid jitter
+      Body.setPosition(ball, newPos);
+    }
+  }
+
+  // Gesture detection: dribble oscillation and flick for shooting
+  let lastDribbleTime = 0;
+  let lastShotTime = 0;
+  const GESTURE_DEBOUNCE_MS = 100; // to match requirements
+
+  function detectDribbleAndFlick(vel, vHistory, dt){
+    const now = performance.now();
+    // detect quick upward flick for shooting
+    if(Math.abs(vel.y) > Math.abs(vel.x) && vel.y < -FLICK_VY_THRESHOLD){
+      if(now - lastShotTime > GESTURE_DEBOUNCE_MS){
+        triggerShot({x: vel.x, y: vel.y});
+        lastShotTime = now;
+      }
+    }
+
+    // Detect vertical oscillation -> dribble
+    if(vHistory.length >= DRIBBLE_WINDOW){
+      const maxY = Math.max(...vHistory);
+      const minY = Math.min(...vHistory);
+      if((maxY - minY) > DRIBBLE_THRESHOLD){
+        if(now - lastDribbleTime > 200){
+          triggerDribble();
+          lastDribbleTime = now;
+        }
+      }
+    }
+  }
+
+  // -----------------------------
+  // Gameplay actions
+  // -----------------------------
+  function triggerDribble(){
+    // Dribble animation: small downward impulse if ball near finger
+    const dir = Vector.normalise(Vector.sub(ball.position, {x:lastFinger.x, y:lastFinger.y}));
+    Body.applyForce(ball, ball.position, {x: dir.x * 0.0005, y: 0.015});
+    // For visual feedback we could spawn particles — omitted for brevity
+  }
+
+  function triggerShot(vel){
+    // Use finger velocity to impart an impulse to the ball. Upscale to taste.
+    const impulseScale = 0.00008; // tune for feel
+    Body.applyForce(ball, ball.position, {x: vel.x * impulseScale, y: vel.y * impulseScale});
+  }
+
+  // Fallback button handlers (for mobile or tracking fails)
+  btnMove.addEventListener('click', ()=>{
+    if(lastFinger) return; // if tracking active, ignore
+    // move ball to center of screen
+    Body.setPosition(ball, {x: innerWidth/2, y: innerHeight/2});
+  });
+  btnDribble.addEventListener('click', ()=>{ triggerDribble(); });
+  btnShoot.addEventListener('click', ()=>{ triggerShot({x:0,y:-2000}); });
+
+  pauseBtn.addEventListener('click', ()=>{ running = !running; pauseBtn.textContent = running ? 'Pause' : 'Resume'; });
+  restartBtn.addEventListener('click', ()=>{ score = 0; scoreEl.textContent = 0; Body.setPosition(ball, {x:200,y:200}); Body.setVelocity(ball, {x:0,y:0}); });
+
+  // -----------------------------
+  // Game loop: custom drawing (separate from physics step)
+  // -----------------------------
+  function draw(){
+    // clear
+    ctx.clearRect(0,0,innerWidth,innerHeight);
+
+    // Draw court background (simple)
+    drawCourt();
+
+    // Draw hoop
+    drawHoop();
+
+    // Draw ball (sync with physics body)
+    drawBall();
+
+    // Draw fingertip cursor for feedback
+    if(lastFinger){
+      ctx.beginPath();
+      ctx.arc(lastFinger.x, lastFinger.y, 8, 0, Math.PI*2);
+      ctx.fillStyle = 'rgba(255,107,53,0.95)';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = 'white';
+      ctx.stroke();
+    }
+
+    // draw simple UI hints
+    if(!lastFinger){
+      ctx.fillStyle = 'rgba(0,0,0,0.06)';
+      ctx.fillRect(16, innerHeight - 120, 260, 88);
+      ctx.fillStyle = '#111';
+      ctx.font = '14px sans-serif';
+      ctx.fillText('Tip: Allow camera access. Use your index fingertip to move, flick up to shoot, move vertically to dribble.', 26, innerHeight - 84);
+    }
+
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+
+  // Physics runner step — keep it stable and independent
+  (function physicsStep(){
+    if(running){
+      Engine.update(engine, 1000/60);
+    }
+    requestAnimationFrame(physicsStep);
+  })();
+
+  // Drawing helpers
+  function drawBall(){
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(ball.position.x, ball.position.y, BALL_RADIUS, 0, Math.PI*2);
+    ctx.fillStyle = '#ff6b35';
+    ctx.fill();
+    // ball marker
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#cc4b1a';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawHoop(){
+    // Rim
+    const rimX = innerWidth - 60, rimY = 160;
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(rimX, rimY, 50, 8, 0, 0, Math.PI*2);
+    ctx.fillStyle = '#bb2222';
+    ctx.fill();
+    ctx.restore();
+
+    // Backboard
+    ctx.save();
+    ctx.fillStyle = '#ddd';
+    ctx.fillRect(innerWidth - 150, 80, 8, 120);
+    ctx.restore();
+  }
+
+  function drawCourt(){
+    // simple shaded floor at bottom
+    const h = innerHeight;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillRect(0, h - 140, innerWidth, 140);
+    ctx.restore();
+  }
+
+  // -----------------------------
+  // Timer logic
+  // -----------------------------
+  setInterval(()=>{
+    if(running){
+      countdown = Math.max(0, countdown - 1);
+      timerEl.textContent = countdown + 's';
+    }
+  }, 1000);
+
+  // -----------------------------
+  // Performance tips and optimizations included inline
+  // -----------------------------
+  /*
+   * - We use MediaPipe modelComplexity=0 for lower latency on mobile.
+   * - We avoid expensive canvas operations and repeated layout reads. Only minimal drawing each frame.
+   * - Finger->ball mapping uses velocity nudges rather than teleportation to keep physics stable.
+   * - debounce thresholds (GESTURE_DEBOUNCE_MS) reduce accidental double triggers.
+   * - Use devicePixelRatio-aware canvas sizing to keep visuals crisp on high-DPI displays.
+   * - For production, consider:
+   *    - OffscreenCanvas (where supported) to move rendering off main thread.
+   *    - WebAssembly-based physics or reduced physics step rate for very low-power devices.
+   *    - GPU-accelerated transforms (CSS) for UI overlays, avoid animating canvas size.
+   */
+
+  // -----------------------------
+  // Accessibility & Permission handling
+  // -----------------------------
+  // We prompt for camera permission via getUserMedia (startCamera). If denied, fallback buttons remain.
+  // Ensure app is served over https/localhost — otherwise getUserMedia is blocked in modern browsers.
+
+  </script>
+</body>
+</html>
